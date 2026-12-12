@@ -1596,7 +1596,7 @@ static gboolean rebuild_idle(gpointer data)
 	if (rec->state != OURS_FILLED || rec->source == NULL)
 		return FALSE;
 	if (rec->window == NULL) {
-		note("the menu's window is gone; the menu is no longer followed");
+		note("the menu's window was gone at a rebuild; the menu is no longer followed");
 		stop_following(rec);
 		return FALSE;
 	}

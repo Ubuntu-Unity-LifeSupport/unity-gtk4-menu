@@ -17,7 +17,7 @@
  *
  *   cc -o latetest tests/latetest.c $(pkg-config --cflags --libs gtk4 x11)
  *   for c in 1 2 3 4 5 7 8 9 11 12 13 14 15 16 17 18 19 20 21 22 \
- *            23 24 25 26 27 28 29 30 31 32 33 34 35; do
+ *            23 24 25 26 27 28 29 30 31 32 33 34 35 36; do
  *     dbus-run-session -- xvfb-run -a env G_DEBUG=fatal-criticals \
  *       UNITY_GTK4_MENU_FORCE=1 UNITY_GTK4_MENU_DEBUG=1 \
  *       UNITY_GTK4_MENU_LOG=/tmp/latetest-$c.log \
@@ -65,7 +65,8 @@
  *  27  the owner destroyed: (a) a smaller secondary menu taken, (b) nothing
  *      shown, then a page added later, (c) the window closed
  *  28  two instances of one class: the stand-in moves to the page shown,
- *      also with the old stand-in outliving its removal
+ *      a property action's state follows that page, also with the old
+ *      stand-in outliving its removal
  *  29  a realize-time popover menu bar in the content comes back
  *  30  the same model behind a new owner: adopted, nothing on D-Bus
  *  31  a crossfade: at most two relooks
@@ -75,6 +76,9 @@
  *  34  relabels look at no other window; a new action looks at each once
  *  35  the window destroyed and the application quit with a relook pending
  *      (run under valgrind too)
+ *  36  one holder above two pages' buttons: the stand-in moves to the other
+ *      owner, and the old one's end, after the new one exists, leaves the
+ *      holder's enabled state reaching the new one
  * (6 and 6a, which need libadwaita, are in latetest-adw.py.)
  */
 #include <gtk/gtk.h>
@@ -518,10 +522,47 @@ static void demo_act(GtkWidget *widget, const char *name, GVariant *param)
 	activated_on = widget;
 }
 
+/* "flag", a boolean kept as object data, behind the property action
+   demo.flag (case 28). */
+static void demo_box_set_property(GObject *object, guint id,
+				  const GValue *value, GParamSpec *pspec)
+{
+	g_object_set_data(object, "latetest-flag",
+			  GINT_TO_POINTER(g_value_get_boolean(value)));
+}
+
+static void demo_box_get_property(GObject *object, guint id, GValue *value,
+				  GParamSpec *pspec)
+{
+	g_value_set_boolean(value, GPOINTER_TO_INT(g_object_get_data(
+					   object, "latetest-flag")));
+}
+
 static void demo_box_class_init(gpointer klass, gpointer data)
 {
+	GObjectClass *object_class = G_OBJECT_CLASS(klass);
+	object_class->set_property = demo_box_set_property;
+	object_class->get_property = demo_box_get_property;
+	g_object_class_install_property(
+		object_class, 1,
+		g_param_spec_boolean("flag", NULL, NULL, FALSE, G_PARAM_READWRITE));
 	gtk_widget_class_install_action(GTK_WIDGET_CLASS(klass), "demo.act",
 					NULL, demo_act);
+	gtk_widget_class_install_property_action(GTK_WIDGET_CLASS(klass),
+						 "demo.flag", "flag");
+}
+
+/* The boolean state of WINDOW's action NAME; FALSE without one. */
+static gboolean action_state_true(GtkWidget *window, const char *name)
+{
+	GVariant *v = g_action_group_get_action_state(G_ACTION_GROUP(window),
+						      name);
+	gboolean on = v != NULL &&
+		      g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN) &&
+		      g_variant_get_boolean(v);
+	if (v != NULL)
+		g_variant_unref(v);
+	return on;
 }
 
 static GType demo_box_type(void)
@@ -1224,13 +1265,29 @@ static void run_case(void)
 		wait_filled();
 		spin(300);
 		CHECK_FIRST("Main-0");
+		/* the realize look already printed the Doc button's candidate
+		   line; the relook must print it again */
+		int docs = log_count("shown=1 primary=0 app./win. items=1");
 		gtk_widget_set_visible(b_main, FALSE);
-		wait_log_n("relook", 1);
-		CHECK_LOG(1, "relook: the menu followed is kept");
-		CHECK_LOG(1, "shown=1 primary=0 app./win. items=1");
+		wait_log_n("] relook\n", 1);
+		if (!control) {
+			CHECK(log_count("] relook\n") == 1, "%d relooks, not 1",
+			      log_count("] relook\n"));
+			CHECK(log_count("relook: the menu followed is kept") == 1,
+			      "the relook did not keep the menu followed");
+			CHECK(log_count("shown=1 primary=0 app./win. items=1") ==
+				      docs + 1,
+			      "the relook did not see the shown Doc menu");
+		}
 		CHECK_FIRST("Main-0");
+		/* the followed button shown again is not another menu: no
+		   relook (late_mapped skips the owner) */
 		gtk_widget_set_visible(b_main, TRUE);
-		wait_log_n("relook", 2);
+		spin(500);
+		if (!control)
+			CHECK(log_count("] relook\n") == 1,
+			      "%d relooks after the followed button came back, not 1",
+			      log_count("] relook\n"));
 		CHECK_LOG(0, "switched to the shown menu");
 		CHECK_FIRST("Main-0");
 		break;
@@ -1306,6 +1363,7 @@ static void run_case(void)
 		gtk_window_destroy(GTK_WINDOW(window));
 		spin(300);
 		CHECK_LOG(1, "the menu's window is gone; the menu is no longer followed");
+		CHECK_LOG(0, "the menu's window was gone at a rebuild");
 		break;
 	}
 
@@ -1315,6 +1373,7 @@ static void run_case(void)
 			GMenu *m = g_menu_new();
 			g_menu_append(m, k ? "Second" : "First", "app.new");
 			g_menu_append(m, "Act", "demo.act");
+			g_menu_append(m, "Flag", "demo.flag");
 			box[k] = g_object_new(demo_box_type(), NULL);
 			gtk_box_append(GTK_BOX(box[k]),
 				       page_with_menu(G_MENU_MODEL(m), TRUE, NULL));
@@ -1339,6 +1398,17 @@ static void run_case(void)
 		      (void *)activated_on, (void *)box[1]);
 		GAction *now = g_action_map_lookup_action(G_ACTION_MAP(window), standin);
 		CHECK(now != NULL && now != old, "the stand-in was not replaced");
+		const char *flag = "unity-gtk4-menu-demo-flag";
+		CHECK(g_action_group_has_action(G_ACTION_GROUP(window), flag),
+		      "no stand-in for the property action");
+		g_object_set(box[0], "flag", TRUE, NULL); /* the hidden page */
+		spin(100);
+		CHECK(!action_state_true(window, flag),
+		      "the stand-in's state follows the hidden page");
+		g_object_set(box[1], "flag", TRUE, NULL);
+		spin(100);
+		CHECK(action_state_true(window, flag),
+		      "the stand-in's state does not follow the page shown");
 		gtk_widget_action_set_enabled(box[1], "demo.act", FALSE);
 		spin(100);
 		CHECK(now != NULL && !g_action_get_enabled(now),
@@ -1494,6 +1564,55 @@ static void run_case(void)
 		show_page(stack, "p2"); /* schedules a relook */
 		gtk_window_destroy(GTK_WINDOW(window));
 		break; /* the application quits in this turn */
+	}
+
+	case 36: { /* one holder above two owners: compare-then-clear */
+		GtkWidget *stack, *pages[2];
+		for (int k = 0; k < 2; k++) {
+			GMenu *m = g_menu_new();
+			g_menu_append(m, k ? "Second" : "First", "app.new");
+			g_menu_append(m, "Act", "demo.act");
+			pages[k] = page_with_menu(G_MENU_MODEL(m), TRUE, NULL);
+		}
+		window = stack_window(&stack, pages, 2);
+		/* the demo box above the stack holds demo.act for both pages */
+		GtkWidget *holder = g_object_new(demo_box_type(), NULL);
+		g_object_ref(stack);
+		gtk_window_set_child(GTK_WINDOW(window), NULL);
+		gtk_box_append(GTK_BOX(holder), stack);
+		g_object_unref(stack);
+		gtk_window_set_child(GTK_WINDOW(window), holder);
+		gtk_window_present(GTK_WINDOW(window));
+		wait_filled();
+		spin(300);
+		const char *standin = "unity-gtk4-menu-demo-act";
+		GAction *old = g_action_map_lookup_action(G_ACTION_MAP(window), standin);
+		CHECK(old != NULL, "no stand-in after the fill");
+		if (old != NULL)
+			g_object_ref(old); /* outlives its removal */
+		show_page(stack, "p2");
+		wait_log_n("switched to the shown menu", 1);
+		CHECK_LOG(1, "stand-in moved to the menu shown now");
+		GAction *now = g_action_map_lookup_action(G_ACTION_MAP(window), standin);
+		CHECK(now != NULL && now != old, "the stand-in was not replaced");
+		activated_on = NULL;
+		g_action_group_activate_action(G_ACTION_GROUP(window), standin, NULL);
+		spin(100);
+		CHECK(activated_on == holder, "the stand-in activates %p, not the holder %p",
+		      (void *)activated_on, (void *)holder);
+		if (old != NULL)
+			g_object_unref(old); /* its proxy is freed only now */
+		spin(100);
+		gtk_widget_action_set_enabled(holder, "demo.act", FALSE);
+		spin(100);
+		now = g_action_map_lookup_action(G_ACTION_MAP(window), standin);
+		CHECK(now != NULL && !g_action_get_enabled(now),
+		      "the old stand-in's end cut the new one off the holder");
+		gtk_widget_action_set_enabled(holder, "demo.act", TRUE);
+		spin(100);
+		CHECK(now != NULL && g_action_get_enabled(now),
+		      "the new stand-in does not follow the holder back");
+		break;
 	}
 
 	case 34: { /* B: relabels look at no other window; a new action does */
