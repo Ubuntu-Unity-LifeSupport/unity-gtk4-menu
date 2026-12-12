@@ -1,3 +1,17 @@
+unity-gtk4-menu (0.15) resolute; urgency=medium
+
+  * The rebuild that finds the menu's window gone logs a message of its
+    own, not the one the window's destroy handler logs.
+  * tests/latetest.c: case 24 counts the relooks exactly and checks that
+    the relook itself saw the shown secondary menu, and that the followed
+    button shown again causes no relook; case 27 tells the two
+    "no longer followed" paths apart; case 28 checks that a property
+    action's state follows the page shown; new case 36 pins the
+    compare-then-clear in proxy_free (one holder above two owners, the
+    old stand-in freed after the new one exists).
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Sat, 12 Dec 2026 15:42:29 +0000
+
 unity-gtk4-menu (0.14) resolute; urgency=medium
 
   * Follow the menu the window shows, not only the one found first: a menu
